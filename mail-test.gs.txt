@@ -1,0 +1,48 @@
+/*
+ * 「メールの文面」「メール」の画面から、自分あてに本当に送るための、Google Apps Script のプログラム。
+ * 宛先は setup を実行した本人だけ。画面から宛先を受け取らないので、合言葉が漏れても、ほかの人には送れない。
+ * 「申し込みの受け皿.gs」とは、別のプロジェクトに置く。置き方は診療所の画面の「メール」の一番下か、docs/メールの試し送りの準備.md を見る。
+ */
+const DAILY_MAX = 20, KEEP_SECONDS = 21600;
+
+/** 最初に1回だけ実行する。合言葉を作り、宛先を自分に決める。もう一度実行すると、合言葉が新しくなり、古いものは使えなくなる */
+function setup() {
+  PropertiesService.getScriptProperties().setProperties({ SECRET: (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, ""), TO: Session.getEffectiveUser().getEmail() });
+}
+
+function doPost(e) {
+  try {
+    return answer(send(e && e.postData ? e.postData.contents : ""));
+  } catch (error) {
+    // 本文と合言葉は、記録に残さない
+    console.error("送れませんでした：" + error.name);
+    return answer({ ok: false, reason: "failed" });
+  }
+}
+const answer = (result) => ContentService.createTextOutput(JSON.stringify(result)).setMimeType(ContentService.MimeType.JSON);
+const no = (reason) => ({ ok: false, reason });
+const isText = (v, min, max) => typeof v === "string" && v.trim().length >= min && v.length <= max;
+
+function send(text) {
+  if (!text || text.length > 5000) return no("bad");
+  let data;
+  try { data = JSON.parse(text); } catch (error) { return no("bad"); }
+  const store = PropertiesService.getScriptProperties(), secret = store.getProperty("SECRET"), to = store.getProperty("TO");
+  if (!data || !secret || !to || data.secret !== secret) return no("secret");
+  if (typeof data.id !== "string" || !/^[\w-]{8,40}$/.test(data.id) || !isText(data.subject, 1, 200) || /[\r\n]/.test(data.subject) || !isText(data.body, 1, 3000) || !isText(data.from, 0, 40) || /[\r\n<>"]/.test(data.from)) return no("bad");
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    const today = Utilities.formatDate(new Date(), "Asia/Tokyo", "yyyy-MM-dd"), last = JSON.parse(store.getProperty("count") || "{}"), n = last.day === today ? last.n : 0;
+    const cache = CacheService.getScriptCache();
+    // 送り直しで、もう送ってあるもの
+    if (cache.get(data.id)) return { ok: true, count: n, max: DAILY_MAX };
+    if (n >= DAILY_MAX || MailApp.getRemainingDailyQuota() < 1) return no("limit");
+    MailApp.sendEmail(to, "【試し送り】" + data.subject, data.body, data.from.trim() ? { name: data.from.trim() } : {});
+    cache.put(data.id, "1", KEEP_SECONDS);
+    store.setProperty("count", JSON.stringify({ day: today, n: n + 1 }));
+    return { ok: true, count: n + 1, max: DAILY_MAX };
+  } finally {
+    lock.releaseLock();
+  }
+}
